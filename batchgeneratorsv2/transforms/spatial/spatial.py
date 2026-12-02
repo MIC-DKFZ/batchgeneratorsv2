@@ -10,13 +10,21 @@ from torch.nn.functional import grid_sample
 
 from batchgeneratorsv2.helpers.scalar_type import RandomScalar, sample_scalar
 from batchgeneratorsv2.transforms.base.basic_transform import BasicTransform
+from batchgeneratorsv2.transforms.spatial.seg_corner_sampling import (CornerGeometry, corner_sampling_supported,
+                                                                    resample_seg_channel)
 from batchgeneratorsv2.transforms.utils.cropping import crop_tensor
 
 
 SEG_TIEBREAKS = ('nearest', 'lowest', 'highest')
+# 2D channels go through the corner path from this many labels on; with fewer, the few grid_sample calls of the
+# per-label path are cheaper (measured for 64^2 to 512^2 patches). 3D channels always do
+_CORNER_PATH_MIN_2D_LABELS = 16
 
 
 class SpatialTransform(BasicTransform):
+    # private switch for tests: False forces the per-label grid_sample path for the segmentation
+    _seg_corner_path = True
+
     def __init__(self,
                  patch_size: Tuple[int, ...],
                  patch_center_dist_from_border: Union[int, List[int], Tuple[int, ...]],
@@ -143,6 +151,11 @@ class SpatialTransform(BasicTransform):
         bound = self._kernel_bound(spatial_shape).min()
         gmin, gmax = torch.aminmax(grid)
         return not (-gmin.item() <= bound and gmax.item() <= bound)
+
+    def _corner_path_pays(self, n_labels: int) -> bool:
+        if len(self.patch_size) == 3:
+            return True
+        return n_labels >= _CORNER_PATH_MIN_2D_LABELS
 
     def get_parameters(self, **data_dict) -> dict:
         dim = data_dict['image'].ndim - 1
@@ -380,6 +393,12 @@ class SpatialTransform(BasicTransform):
             # straight into it) rather than allocating a bool and a float tensor afresh per label: one pass over
             # the input per label instead of two. Allocated on first use, so single-label channels never need it
             ind_buf = []
+            # Where it is faster, a channel is resampled from the labels at each output voxel's interpolation corners
+            # instead of one grid_sample per label (seg_corner_sampling.py). Same output; see there for why.
+            use_corners = (self._seg_corner_path and pads and self.mode_seg == 'bilinear' and not self.align_corners
+                           and segmentation.device.type == 'cpu'
+                           and corner_sampling_supported(segmentation.shape[1:], segmentation.dtype, pad_label, grid))
+            corner_geometry = None
 
             for c in range(segmentation.shape[0]):
                 labels = torch.from_numpy(np.sort(pd.unique(segmentation[c].numpy().ravel())))
@@ -387,6 +406,12 @@ class SpatialTransform(BasicTransform):
                     labels = torch.unique(torch.cat((labels, torch.tensor([pad_label]).to(labels.dtype))))
                 if len(labels) == 1:
                     result_seg[c] = labels[0].item()
+                    continue
+                if use_corners and self._corner_path_pays(len(labels)):
+                    if corner_geometry is None:
+                        corner_geometry = CornerGeometry(segmentation.shape[1:], grid)
+                    result_seg[c] = resample_seg_channel(segmentation[c], labels, int(pad_label), may_reach_outside,
+                                                         self.seg_tiebreak, corner_geometry, tuple(self.patch_size))
                     continue
 
                 def _score(u):
