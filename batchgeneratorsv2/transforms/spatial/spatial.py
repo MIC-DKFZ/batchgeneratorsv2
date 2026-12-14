@@ -146,10 +146,13 @@ class SpatialTransform(BasicTransform):
             return 1 - 2 * margin / np.maximum(size - 1, 1e-12)
         return 1 - (2 * margin + 1) / size
 
-    def _may_reach_outside(self, grid: torch.Tensor, spatial_shape: Tuple[int, ...]) -> bool:
-        """False guarantees that no kernel reaches outside. One contiguous pass over the grid, under 1 ms at 128^3."""
+    def _may_reach_outside(self, grid: torch.Tensor, spatial_shape: Tuple[int, ...], grid_range=None) -> bool:
+        """
+        False guarantees that no kernel reaches outside. One contiguous pass over the grid, under 1 ms at 128^3.
+        grid_range: torch.aminmax(grid), if the caller has it.
+        """
         bound = self._kernel_bound(spatial_shape).min()
-        gmin, gmax = torch.aminmax(grid)
+        gmin, gmax = torch.aminmax(grid) if grid_range is None else grid_range
         return not (-gmin.item() <= bound and gmax.item() <= bound)
 
     def _corner_path_pays(self, n_labels: int) -> bool:
@@ -388,7 +391,8 @@ class SpatialTransform(BasicTransform):
             # The padding label enters the argmax only for patches whose kernel reaches outside the image, which
             # _may_reach_outside establishes cheaply; the usual patch stays inside, and its scores are computed
             # exactly as they would be without padding.
-            may_reach_outside = pads and self._may_reach_outside(grid, segmentation.shape[1:])
+            grid_range = torch.aminmax(grid) if pads else None  # one pass over the grid for the two checks below
+            may_reach_outside = pads and self._may_reach_outside(grid, segmentation.shape[1:], grid_range)
             # every label's indicator is built into the same input-sized float buffer (torch.eq writes 0. / 1.
             # straight into it) rather than allocating a bool and a float tensor afresh per label: one pass over
             # the input per label instead of two. Allocated on first use, so single-label channels never need it
@@ -397,17 +401,27 @@ class SpatialTransform(BasicTransform):
             # instead of one grid_sample per label (seg_corner_sampling.py). Same output; see there for why.
             use_corners = (self._seg_corner_path and pads and self.mode_seg == 'bilinear' and not self.align_corners
                            and segmentation.device.type == 'cpu'
-                           and corner_sampling_supported(segmentation.shape[1:], segmentation.dtype, pad_label, grid))
+                           and corner_sampling_supported(segmentation.shape[1:], segmentation.dtype, pad_label, grid,
+                                                         grid_range))
             corner_geometry = None
 
+            # Where every channel with more than one label takes the corner path (3D), the label set itself is not
+            # needed, only whether it has one, two or more labels: None stands for 'more than two' below
+            corners_whatever_the_labels = use_corners and self._corner_path_pays(2)
+
             for c in range(segmentation.shape[0]):
-                labels = torch.from_numpy(np.sort(pd.unique(segmentation[c].numpy().ravel())))
-                if may_reach_outside:
+                if corners_whatever_the_labels:
+                    labels = _labels_if_at_most_two(segmentation[c])
+                else:
+                    labels = torch.from_numpy(np.sort(pd.unique(segmentation[c].numpy().ravel())))
+                if may_reach_outside and labels is not None:
                     labels = torch.unique(torch.cat((labels, torch.tensor([pad_label]).to(labels.dtype))))
-                if len(labels) == 1:
+                    if corners_whatever_the_labels and len(labels) > 2:
+                        labels = None
+                if labels is not None and len(labels) == 1:
                     result_seg[c] = labels[0].item()
                     continue
-                if use_corners and self._corner_path_pays(len(labels)):
+                if use_corners and (labels is None or self._corner_path_pays(len(labels))):
                     if corner_geometry is None:
                         corner_geometry = CornerGeometry(segmentation.shape[1:], grid)
                     result_seg[c] = resample_seg_channel(segmentation[c], labels, int(pad_label), may_reach_outside,
@@ -522,6 +536,33 @@ class SpatialTransform(BasicTransform):
     def _apply_to_bbox(self, bbox, **params):
         raise NotImplementedError
     
+
+# _labels_if_at_most_two looks at every such voxel first: three different values among them settle the question
+_LABEL_PROBE_STRIDE = 4099
+
+
+def _labels_if_at_most_two(seg: torch.Tensor):
+    """
+    The distinct values of an integer segmentation channel, sorted (as np.sort(pd.unique(...)) returns them), if
+    there are at most two of them, else None. Most channels are answered from a few thousand voxels (three or more
+    labels) or from their minimum and maximum (one label, or two adjacent ones); only two labels that are further
+    apart need a look at every voxel to rule out a third value in between.
+    """
+    a = seg.numpy().reshape(-1)
+    if a.size == 0:
+        return torch.from_numpy(a.copy())
+    if len(np.unique(a[::_LABEL_PROBE_STRIDE])) > 2:
+        return None
+    lo, hi = a.min(), a.max()
+    if lo == hi:
+        return torch.from_numpy(np.array([lo], dtype=a.dtype))
+    if int(hi) - int(lo) > 1:
+        for s in range(0, a.size, 1 << 16):
+            block = a[s:s + (1 << 16)]
+            if ((block != lo) & (block != hi)).any():
+                return None
+    return torch.from_numpy(np.array([lo, hi], dtype=a.dtype))
+
 
 def _label_boxes(labels: torch.Tensor, max_label: int):
     """

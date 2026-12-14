@@ -2,6 +2,7 @@ import unittest
 from unittest import mock
 
 import numpy as np
+import pandas as pd
 import torch
 from torch.nn.functional import grid_sample
 
@@ -244,6 +245,70 @@ class TestSegCornerSampling(unittest.TestCase):
                 for tiebreak in ('nearest', 'lowest', 'highest'):
                     self._compare_direct(seg, grid, tiebreak)
                 self._compare_direct(seg, grid, border='zeros', pad=0)
+
+    def test_labels_if_at_most_two(self):
+        # must agree with the label set the per-label path computes: values, order and dtype for one or two labels,
+        # None for more
+        def check(seg):
+            expected = np.sort(pd.unique(seg.numpy().ravel()))
+            got = spatial._labels_if_at_most_two(seg)
+            if len(expected) > 2:
+                self.assertIsNone(got, f'{expected}')
+            else:
+                self.assertEqual(got.dtype, seg.dtype)
+                self.assertEqual(got.tolist(), expected.tolist())
+
+        rng = np.random.RandomState(11)
+        stride = spatial._LABEL_PROBE_STRIDE
+        for dtype in (torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64):
+            info = torch.iinfo(dtype)
+            for values in ([0], [info.min], [info.max], [0, 1], [info.max - 1, info.max], [info.min, info.max],
+                           [0, 2], [3, 100], [0, 1, 2], [info.min, 0, info.max], [1, 5, 9, 100]):
+                for n in (1, 2, 50, stride - 1, stride, stride + 1, 3 * stride + 5):
+                    seg = torch.tensor(values, dtype=dtype)[torch.from_numpy(rng.randint(0, len(values), size=n))]
+                    check(seg)
+                    check(seg.reshape(1, -1))
+        # one voxel of another label, on and off the voxels looked at first, between and beyond the two others
+        for values, other in (([0, 1], 2), ([0, 1], -1), ([0, 2], 1), ([5, 50], 20), ([5, 50], 100), ([7], 8), ([7], 90)):
+            for position in (0, 1, stride, stride + 1, 2 * stride - 1, 3 * stride + 4):
+                seg = torch.tensor(values, dtype=torch.int16)[torch.from_numpy(rng.randint(0, len(values), size=(5, stride)))]
+                seg.view(-1)[position] = other
+                check(seg)
+                check(seg.t())  # not contiguous
+        check(torch.zeros((0, 3), dtype=torch.int16))
+
+    def test_label_set_of_the_whole_image(self):
+        # the per-label path treats two labels differently from more, counted over the whole image: a third label
+        # far from the patch, or only brought in by the padding, must count
+        rng = np.random.RandomState(12)
+        torch.manual_seed(12)
+        for rep in range(12):
+            seg = torch.from_numpy(rng.randint(0, 2, size=(1, 20, 12, 12))).to(torch.int16)
+            g = torch.round((torch.rand(6, 6, 6, 3) * 0.8 - 0.4) * 32) / 32  # lattice: many exact ties
+            if rep % 3 == 1:
+                seg[0, -1, -1, -1] = 5  # never read
+            elif rep % 3 == 2:
+                g[0, 0, 0] = 1.5  # one point beyond the image: the padding label joins
+            g[..., 2] = g[..., 2] * 0.5 - 0.4  # the patch stays in the first half of the first axis
+            for tiebreak in ('nearest', 'lowest', 'highest'):
+                self._compare_direct(seg, g, tiebreak)
+
+    def test_label_set_passed_to_the_corner_path(self):
+        # two labels (the padding label counts where the patch reaches outside) are passed on, more are not
+        seg = torch.zeros((1, 10, 10, 10), dtype=torch.int16)
+        seg[0, :5] = 3
+        inside = torch.rand(4, 4, 4, 3) * 1.6 - 0.8
+        reaching = inside.clone()
+        reaching[0, 0, 0, 0] = 1.2
+        three = seg.clone()
+        three[0, -1, -1, -1] = 7
+        for s, g, expected in ((seg, inside, [0, 3]), (seg, reaching, None), (three, inside, None),
+                               (torch.full_like(seg, 3), reaching, [-1, 3])):
+            t = SpatialTransform((4, 4, 4), 0, False, border_mode_seg='constant', padding_value_seg=-1)
+            with mock.patch.object(spatial, 'resample_seg_channel', wraps=spatial.resample_seg_channel) as corner_path:
+                t._apply_to_segmentation(s, grid=g, center_location_in_pixels=None)
+            labels = corner_path.call_args[0][1]
+            self.assertEqual(labels if labels is None else labels.tolist(), expected)
 
     def test_dispatch(self):
         self.assertTrue(SpatialTransform((8, 8, 8), 0, False)._corner_path_pays(2))

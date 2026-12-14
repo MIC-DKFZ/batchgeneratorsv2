@@ -54,18 +54,20 @@ _new_buffer = torch.empty
 MAX_EXTENT = 4096
 
 
-def corner_sampling_supported(spatial_shape, dtype: torch.dtype, pad_label: float, grid: torch.Tensor) -> bool:
+def corner_sampling_supported(spatial_shape, dtype: torch.dtype, pad_label: float, grid: torch.Tensor,
+                              grid_range=None) -> bool:
     """
     Integer label maps whose padding label is representable in their dtype (the per-label path wraps it otherwise),
     sources within MAX_EXTENT, and finite grids of sane magnitude (corner indices are converted to integers here;
     converting NaN or huge values is platform dependent, so such grids stay on the per-label path).
+    grid_range: torch.aminmax(grid), if the caller has it.
     """
     if dtype.is_floating_point or dtype == torch.bool or not float(pad_label).is_integer():
         return False
     info = torch.iinfo(dtype)
     if not (info.min <= pad_label <= info.max and max(spatial_shape) <= MAX_EXTENT):
         return False
-    gmin, gmax = torch.aminmax(grid)
+    gmin, gmax = torch.aminmax(grid) if grid_range is None else grid_range
     return bool(torch.isfinite(gmin) and torch.isfinite(gmax)) and max(-float(gmin), float(gmax)) <= 64
 
 
@@ -134,11 +136,13 @@ def resample_seg_channel(seg: torch.Tensor, labels: torch.Tensor, pad_label: int
                          tiebreak: str, geo: CornerGeometry, out_shape) -> torch.Tensor:
     """
     One channel of SpatialTransform._apply_to_segmentation for mode_seg='bilinear' with zeros/constant padding.
-    labels: the channel's label set as the reference computes it (with pad_label added if may_reach_outside).
+    labels: the channel's label set as the reference computes it (with pad_label added if may_reach_outside). None
+    stands for any set of more than two labels: the reference only treats two labels differently (one score against
+    half of SCALE instead of an argmax), and the corners know the labels that matter at each voxel.
     """
     flat = seg.reshape(-1)
     result = torch.empty(geo.n, dtype=seg.dtype)
-    two_labels = len(labels) == 2
+    two_labels = labels is not None and len(labels) == 2
     exact, exact_near, outside = [], [], []
     waiting = []  # boundary voxels and the labels at their corners (2^dim, m), collected for step 2
 
@@ -388,7 +392,7 @@ def _decide(slots, scores, L, nn_label, labels, tiebreak: str, dtype) -> torch.T
     m = slots.shape[1]
     L64 = L.to(torch.int64)
     half = torch.tensor(SCALE / 2, dtype=torch.float16)
-    if len(labels) == 2:
+    if labels is not None and len(labels) == 2:
         lo, hi = int(labels[0]), int(labels[1])
         row = int(torch.searchsorted(L64, torch.tensor([hi])).clamp_max(len(L) - 1))
         # where hi is not among the candidate labels it scores 0 (as in the reference, up to the padding formula's
