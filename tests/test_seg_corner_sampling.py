@@ -169,6 +169,82 @@ class TestSegCornerSampling(unittest.TestCase):
         g = torch.rand(6, 6, 2) * 2.4 - 1.2
         self._compare_direct(seg, g, pad=300)
 
+    def test_small_blocks(self):
+        # patches of many blocks: the boundary voxels of several blocks go through step 2 together, the voxels with
+        # corners on both sides of the image border in blocks of their own, and step 3 splits its points when they
+        # carry many labels
+        with mock.patch.object(corner_sampling, '_BLOCK', 97):
+            self._compare(60, 5)
+        with mock.patch.object(corner_sampling, '_BLOCK', 700), mock.patch.object(corner_sampling, '_MAX_TABLE', 600):
+            self._compare(40, 6)
+
+    def test_step_3_splits_its_points(self):
+        # step 3 bounds its (labels x points) score table by halving the points. Without margin decisions every
+        # boundary voxel of a noise label map goes there, a grid on the voxel centres and edges sends all of them
+        rng = np.random.RandomState(13)
+        torch.manual_seed(13)
+        seg = torch.from_numpy(rng.randint(0, 9, size=(1, 14, 13, 12))).to(torch.int16)
+        lattice = torch.stack(torch.meshgrid(*[torch.arange(-13, 14) / 12.] * 3, indexing='ij'), -1)
+        with mock.patch.object(corner_sampling, '_MAX_TABLE', 600):
+            self._compare_direct(seg, lattice)
+            with mock.patch.object(corner_sampling, '_MARGIN', float('inf')):
+                self._compare_direct(seg, torch.rand(11, 12, 13, 3) * 2.2 - 1.1, 'lowest')
+
+    def test_independent_of_coordinate_rounding(self):
+        # a grid_sample whose pixel coordinates differ slightly from the ones computed here, as another platform's
+        # might: sample points on voxel centres then read their corners from the other side. The reference follows,
+        # and so must the corner path, without reading a voxel it has not written
+        def nan_buffer(shape, dtype):
+            return torch.full(shape, float('nan'), dtype=dtype)
+        for factor in (1 - 2e-6, 1 + 2e-6):
+            def grid_sample_shifted(input, grid, mode='bilinear', padding_mode='zeros', align_corners=None):
+                return grid_sample(input, grid * factor, mode=mode, padding_mode=padding_mode,
+                                   align_corners=align_corners)
+            with mock.patch.object(spatial, 'grid_sample', grid_sample_shifted), \
+                    mock.patch.object(corner_sampling, 'grid_sample', grid_sample_shifted), \
+                    mock.patch.object(corner_sampling, '_new_buffer', nan_buffer):
+                self._compare(60, 7)
+
+    def test_thin_images_and_patches_beyond_the_image(self):
+        # an image that is a single voxel thick has no interpolation cell inside it, one of two voxels a single
+        # layer of them; a patch much larger than the image has most of its voxels beyond it
+        rng = np.random.RandomState(9)
+        torch.manual_seed(9)
+        shapes = [((1, 12, 11), (3, 10, 9)), ((9, 1, 12), (8, 3, 10)), ((2, 7, 2), (4, 6, 4)), ((1, 1, 1), (3, 3, 3)),
+                  ((5, 6, 7), (12, 14, 13)), ((1, 30), (8, 24)), ((25, 1), (20, 6)), ((2, 2), (9, 9)), ((6, 5), (30, 28))]
+        for shape, patch in shapes:
+            for rep in range(6):
+                seg = torch.from_numpy(rng.randint(0, 3, size=(1, *shape))).to(torch.int16)
+                g = torch.rand(*patch, len(shape)) * 4 - 2
+                if rep % 2:  # coordinates on and between voxels, also at the border
+                    g = torch.round(g * 4) / 4
+                for border, pad in (('constant', -1), ('constant', 1), ('zeros', 0)):
+                    self._compare_direct(seg, g, ('nearest', 'lowest', 'highest')[rep % 3], pad=pad, border=border)
+
+    def test_coordinates_at_the_image_border(self):
+        # sample points exactly on the outermost voxel centres: the patch does not reach outside
+        # (_may_reach_outside is False), yet the upper corner of such a point's cell is beyond the image. Also one
+        # float further out, and on every voxel centre and voxel edge of the image and of one voxel around it
+        rng = np.random.RandomState(10)
+        torch.manual_seed(10)
+        for shape in ((8, 8, 8), (16, 16), (4, 4, 4), (6, 9, 7), (11, 5)):
+            dim = len(shape)
+            seg = torch.from_numpy(rng.randint(0, 3, size=(1, *shape))).to(torch.int16)
+            bound = torch.tensor([1 - 1 / s for s in shape[::-1]], dtype=torch.float32)
+            g = (torch.rand(*([9] * dim), dim) * 2 - 1) * bound.min()
+            on_border = torch.rand(g.shape) < 0.3
+            g = torch.where(on_border, torch.sign(g) * bound, g)
+            if len(set(shape)) == 1:  # bound is a float32 for these sizes
+                t = SpatialTransform(tuple(g.shape[:-1]), 0, False, border_mode_seg='constant', padding_value_seg=-1)
+                self.assertFalse(t._may_reach_outside(g, shape))
+            beyond = torch.where(on_border, torch.nextafter(g, 2 * g), g)
+            half_voxels = [(torch.arange(-2, 2 * s + 3, dtype=torch.float32) + 1) / s - 1 for s in shape[::-1]]
+            lattice = torch.stack(torch.meshgrid(*half_voxels[::-1], indexing='ij')[::-1], -1)
+            for grid in (g, beyond, lattice):
+                for tiebreak in ('nearest', 'lowest', 'highest'):
+                    self._compare_direct(seg, grid, tiebreak)
+                self._compare_direct(seg, grid, border='zeros', pad=0)
+
     def test_dispatch(self):
         self.assertTrue(SpatialTransform((8, 8, 8), 0, False)._corner_path_pays(2))
         self.assertFalse(SpatialTransform((512, 512), 0, False)._corner_path_pays(5))
