@@ -4,6 +4,7 @@ import numpy as np
 import torch
 from acvl_utils.morphology.morphology_helper import label_with_component_sizes
 
+from batchgeneratorsv2.helpers.bounding_box import bounding_box
 from batchgeneratorsv2.transforms.base.basic_transform import ImageOnlyTransform
 
 
@@ -36,11 +37,15 @@ class RemoveRandomConnectedComponentFromOneHotEncodingTransform(ImageOnlyTransfo
 
     def _apply_to_image(self, img: torch.Tensor, **params) -> torch.Tensor:
         for a in params['apply_to_channels']:
-            workon = img[a].to(bool).numpy()
-            if not np.any(workon):
+            workon = img[a].to(bool)
+            # Components are labelled in the label's bounding box only. skimage numbers them in the raster order of
+            # their first voxel, which is the same in the box as in the whole channel, so ids, sizes and the random
+            # choice below are the same too
+            box = bounding_box(workon)
+            if box is None:
                 continue
             num_voxels = np.prod(workon.shape, dtype=np.uint64)
-            lab, component_sizes = label_with_component_sizes(workon.astype(bool))
+            lab, component_sizes = label_with_component_sizes(np.ascontiguousarray(workon[box].numpy()))
             if len(component_sizes) > 0:
                 valid_component_ids = [i for i, j in component_sizes.items() if j <
                                        num_voxels * self.dont_do_if_covers_more_than_x_percent]
@@ -49,12 +54,13 @@ class RemoveRandomConnectedComponentFromOneHotEncodingTransform(ImageOnlyTransfo
                 # len(valid_component_ids))
                 if len(valid_component_ids) > 0:
                     random_component = np.random.choice(valid_component_ids)
-                    img[a][lab == random_component] = 0
+                    component = torch.from_numpy(lab == random_component)
+                    img[a][box][component] = 0
                     if np.random.uniform() < self.fill_with_other_class_p:
                         other_ch = [i for i in self.channel_idx if i != a]
                         if len(other_ch) > 0:
                             other_class = np.random.choice(other_ch)
-                            img[other_class][lab == random_component] = 1
+                            img[other_class][box][component] = 1
         return img
 
 

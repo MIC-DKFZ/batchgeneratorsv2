@@ -3,6 +3,7 @@ from typing import Union, List, Tuple
 import torch
 
 from batchgeneratorsv2.transforms.base.basic_transform import BasicTransform
+from batchgeneratorsv2.transforms.spatial.spatial import _label_boxes, _label_box
 
 
 class MoveSegAsOneHotToDataTransform(BasicTransform):
@@ -30,8 +31,16 @@ class MoveSegAsOneHotToDataTransform(BasicTransform):
         out = torch.empty((C + len(self.all_labels), *seg.shape), dtype=img.dtype)
         out[:C] = img
         out[C:].zero_()
+        # With many labels, each one is compared only inside its bounding box (one pass over seg finds them all)
+        boxes = None
+        if len(self.all_labels) > 4 and not (seg.dtype.is_floating_point or seg.dtype == torch.bool):
+            info = torch.iinfo(seg.dtype)
+            boxes = _label_boxes(seg, max([int(l) for l in self.all_labels if info.min <= l <= info.max] + [1]))
         for i, l in enumerate(self.all_labels):
-            out[C + i][seg == l] = 1
+            # labels that seg's dtype cannot hold are compared everywhere, as before (torch wraps them into its range)
+            box = (slice(None),) if boxes is None or not info.min <= l <= info.max else _label_box(boxes, l)
+            if box is not None:
+                out[C + i][box][seg[box] == l] = 1
         data_dict['image'] = out
         if self.remove_channel_from_source:
             remaining_channels = [i for i in range(data_dict['segmentation'].shape[0]) if i != self.source_channel_idx]

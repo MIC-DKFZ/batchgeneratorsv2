@@ -5,6 +5,7 @@ import numpy as np
 import torch
 from skimage.morphology import ball, disk
 
+from batchgeneratorsv2.helpers.bounding_box import bounding_box
 from batchgeneratorsv2.helpers.fft_conv import fft_conv
 from batchgeneratorsv2.helpers.scalar_type import RandomScalar, sample_scalar
 from batchgeneratorsv2.transforms.base.basic_transform import ImageOnlyTransform
@@ -50,6 +51,48 @@ def binary_opening_torch(input_tensor, structure_element):
 
 def binary_closing_torch(input_tensor, structure_element):
     return binary_erosion_torch(binary_dilation_torch(input_tensor, structure_element), structure_element)
+
+
+# How many dilations / erosions each of the operators above is made of
+_N_STEPS = {binary_dilation_torch: 1, binary_erosion_torch: 1, binary_opening_torch: 2, binary_closing_torch: 2}
+
+
+def _window(workon: torch.Tensor, operator: Callable, strel: np.ndarray):
+    """
+    The part of the channel the operator's result can differ from 0 in: the label's bounding box, grown along each
+    axis by the structuring element's reach (half its size) per dilation / erosion step. Inside it, computing on the
+    window alone gives the same result as computing on the whole channel: a dilation reads at most that far, and
+    erosion = ~dilation(~x) of a structuring element that contains its origin is False outside the label anyway, so
+    the window's zero padding never shows. Outside it, every operator here returns False.
+    Returns None for a channel without the label, the whole channel where that does not apply (an operator we know
+    nothing about, a structuring element without its origin).
+    """
+    whole = tuple(slice(0, s) for s in workon.shape)
+    n_steps = _N_STEPS.get(operator)
+    if n_steps is None or not strel[tuple((s - 1) // 2 for s in strel.shape)]:
+        return whole
+    box = bounding_box(workon)
+    if box is None:
+        return None
+    return tuple(slice(max(0, b.start - n_steps * (k // 2)), min(s, b.stop + n_steps * (k // 2)))
+                 for b, k, s in zip(box, strel.shape, workon.shape))
+
+
+def _zero_at(img: torch.Tensor, channels: List[int], box: Tuple[slice, ...], mask: torch.Tensor):
+    """img[c][box][mask] = 0 for every c in channels"""
+    if not (img.is_contiguous() and img.device.type == 'cpu'):
+        for c in channels:
+            img[c][box][mask] = 0
+        return
+    # one index_put_ over all channels at the flat positions of the masked voxels
+    idx = torch.nonzero(mask)
+    flat = torch.zeros(idx.shape[0], dtype=torch.long)
+    stride = 1
+    for d in range(mask.ndim - 1, -1, -1):
+        flat += (idx[:, d] + box[d].start) * stride
+        stride *= img.shape[d + 1]
+    ch = torch.tensor([c % img.shape[0] for c in channels], dtype=torch.long)
+    img.view(img.shape[0], -1).index_put_((ch[:, None], flat[None]), torch.zeros((), dtype=img.dtype))
 
 
 class ApplyRandomBinaryOperatorTransform(ImageOnlyTransform):
@@ -99,13 +142,22 @@ class ApplyRandomBinaryOperatorTransform(ImageOnlyTransform):
                 strel = disk(s, dtype=bool)
             else:
                 strel = ball(s, dtype=bool)
-            result = o(workon, torch.from_numpy(strel))
+            # Only the window around the label is computed (the FFTs of the whole patch per label made this the most
+            # expensive transform of the cascade by far with many labels). Same result: the window gets the same
+            # integer counts out of fft_conv, whose rounding error (~1e-3) is far from the 0.5 that round() tolerates
+            box = _window(workon, o, strel)
+            if box is None:  # empty channel: every operator returns an empty map and adds nothing elsewhere
+                img[a].zero_()
+                continue
+            w = workon[box]
+            result = o(w, torch.from_numpy(strel))
             other_ch = [i for i in self.channel_idx if i != a]
             if len(other_ch) > 0:
-                was_added_mask = result & (~workon)
-                for oc in other_ch:
-                    img[oc][was_added_mask] = 0
-            img[a] = result.to(orig_dtype)#torch.from_numpy(result)
+                was_added_mask = result & (~w)
+                if was_added_mask.any():
+                    _zero_at(img, other_ch, box, was_added_mask)
+            img[a].zero_()
+            img[a][box] = result.to(orig_dtype)
         return img
 
 
