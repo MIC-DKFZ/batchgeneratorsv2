@@ -68,7 +68,7 @@ class BrightnessAdditiveTransform(ImageOnlyTransform):
 
         # Apply either synchronized or per-channel brightness shift
         if self.synchronize_channels:
-            shift_value = float(sample_scalar((self.mu, self.sigma), image=img, channel=None))
+            shift_value = float(np.random.normal(self.mu, self.sigma))
             shift = torch.full((c,), shift_value, device=img.device)
         else:
             shift = torch.empty(c, device=img.device).normal_(float(self.mu), float(self.sigma))
