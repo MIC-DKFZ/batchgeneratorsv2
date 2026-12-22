@@ -24,17 +24,15 @@ def crop_tensor(input_tensor, center, crop_size, pad_mode='constant', pad_kwargs
     assert input_tensor.ndim - 1 == dim, "Crop size and input_tensor must have the same number of spatial dimensions"
 
     spatial_shape = input_tensor.shape[-dim:]
-    start = [max(0, cen - cs // 2) for cen, cs in zip(center, crop_size)]
+    # Clamp before computing padding: a window entirely outside the image
+    # needs at most one crop width of padding, regardless of the gap.
+    start = [min(sh, max(0, cen - cs // 2)) for sh, cen, cs in zip(spatial_shape, center, crop_size)]
     end = [min(sh, st + cs) for sh, st, cs in zip(spatial_shape, start, crop_size)]
 
     # Calculate padding
-    padding_needed = [(cs - (e - s)) for cs, s, e in zip(crop_size, start, end)]
-    pad_before = [max(0, - (cen - cs // 2)) for cen, cs in zip(center, crop_size)]
+    padding_needed = [cs - (e - s) for cs, s, e in zip(crop_size, start, end)]
+    pad_before = [min(cs, max(0, cs // 2 - cen)) for cen, cs in zip(center, crop_size)]
     pad_after = [pn - pb for pn, pb in zip(padding_needed, pad_before)]
-
-    # Adjust start and end for the case where the crop is entirely outside the input tensor
-    start = [min(max(0, s), sh) for s, sh in zip(start, spatial_shape)]
-    end = [max(min(e, sh), 0) for e, sh in zip(end, spatial_shape)]
 
     # Perform crop
     slices = [slice(None)] + [slice(s, e) for s, e in zip(start, end)]
