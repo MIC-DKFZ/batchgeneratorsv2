@@ -45,12 +45,20 @@ def binary_erosion_torch(input_tensor, structure_element):
     return ~binary_dilation_torch(~input_tensor, structure_element)
 
 
+def _binary_dilation_unreflected(input_tensor, structure_element):
+    # binary_dilation_torch dilates with the point reflection of structure_element, binary_erosion_torch erodes with
+    # structure_element itself. Opening and closing need the same element for both. Flipping the input and the result
+    # does that. Flipping structure_element is not enough: for even sizes the reflection also moves the origin.
+    dims = tuple(range(input_tensor.ndim))
+    return torch.flip(binary_dilation_torch(torch.flip(input_tensor, dims), structure_element), dims)
+
+
 def binary_opening_torch(input_tensor, structure_element):
-    return binary_dilation_torch(binary_erosion_torch(input_tensor, structure_element), structure_element)
+    return _binary_dilation_unreflected(binary_erosion_torch(input_tensor, structure_element), structure_element)
 
 
 def binary_closing_torch(input_tensor, structure_element):
-    return binary_erosion_torch(binary_dilation_torch(input_tensor, structure_element), structure_element)
+    return binary_erosion_torch(_binary_dilation_unreflected(input_tensor, structure_element), structure_element)
 
 
 # How many dilations / erosions each of the operators above is made of
