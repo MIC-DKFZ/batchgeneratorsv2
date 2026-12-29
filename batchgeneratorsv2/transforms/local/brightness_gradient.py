@@ -53,7 +53,7 @@ class BrightnessGradientAdditiveTransform(ImageOnlyTransform, LocalTransform):
             which ensures the overall mean intensity of the image stays constant.
 
         clip_intensities (bool):
-            If True, clamps image values after modification to their original min/max.
+            If True, clamps each modified channel to the min/max it had before the modification.
             Useful to prevent range overflow.
 
         p_per_channel (float):
@@ -140,18 +140,16 @@ class BrightnessGradientAdditiveTransform(ImageOnlyTransform, LocalTransform):
         return {'kernels': kernels}
 
     def _apply_to_image(self, img: torch.Tensor, **params) -> torch.Tensor:
-        if self.clip_intensities:
-            original_min = img.min()
-            original_max = img.max()
-
         for c, kernel in enumerate(params['kernels']):
             if kernel is None:
                 continue
             kernel_tensor = torch.from_numpy(kernel).to(img.device, dtype=img.dtype)
-            img[c].add_(kernel_tensor)
-
-        if self.clip_intensities:
-            img.clamp_(min=original_min, max=original_max)
+            x = img[c]
+            if self.clip_intensities:
+                original_min, original_max = torch.aminmax(x)
+            x.add_(kernel_tensor)
+            if self.clip_intensities:
+                x.clamp_(min=original_min, max=original_max)
 
         return img
 
