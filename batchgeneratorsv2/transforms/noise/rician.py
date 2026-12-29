@@ -6,7 +6,7 @@ from batchgeneratorsv2.transforms.base.basic_transform import ImageOnlyTransform
 
 class RicianNoiseTransform(ImageOnlyTransform):
     """
-    Adds Rician noise to simulate MRI characteristics.
+    Adds Rician noise to simulate MRI characteristics. Every channel keeps its mean and std.
 
     Args:
         noise_variance (Tuple[float, float]): Range to sample Gaussian noise variance used in Rician computation.
@@ -25,24 +25,24 @@ class RicianNoiseTransform(ImageOnlyTransform):
         noise_real = torch.empty_like(img).normal_(mean=0.0, std=var)
         noise_imag = torch.empty_like(img).normal_(mean=0.0, std=var)
 
-        min_val = img.min()
-        shifted = img - min_val  # fresh owned buffer (img itself is never mutated below)
+        # Each channel is shifted and normalized with its own statistics: channels can have different value ranges, and
+        # the noise only is Rician where the shifted values are close to 0
+        for x, real, imag in zip(img, noise_real, noise_imag):
+            min_val = x.min()
+            # sqrt((x - min_val + noise_real)^2 + noise_imag^2) + min_val, computed in noise_real's buffer
+            rician = real.add_(x - min_val).pow_(2).add_(imag.pow_(2)).sqrt_()
+            rician.add_(min_val)
 
-        # Run the whole Rician pipeline in `shifted`'s buffer. Same elementwise ops in the same order as
-        # sqrt((shifted+noise_real)^2 + noise_imag^2) + min_val, just in place -> bit-identical.
-        rician = shifted.add_(noise_real).pow_(2).add_(noise_imag.pow_(2)).sqrt_()
-        rician.add_(min_val)
+            # Normalize to match original mean and std
+            input_mean, input_std = x.mean(), x.std()
+            rician_mean, rician_std = rician.mean(), rician.std()
 
-        # Normalize to match original mean and std (scalars captured before the in-place normalization)
-        input_mean, input_std = img.mean(), img.std()
-        rician_mean, rician_std = rician.mean(), rician.std()
+            if rician_std > 0:
+                rician.sub_(rician_mean).div_(rician_std).mul_(input_std).add_(input_mean)
+            else:
+                rician.mul_(0).add_(input_mean)  # keep mul_(0) (not fill_) so inf/nan propagate as before
 
-        if rician_std > 0:
-            rician.sub_(rician_mean).div_(rician_std).mul_(input_std).add_(input_mean)
-        else:
-            rician.mul_(0).add_(input_mean)  # keep mul_(0) (not fill_) so inf/nan propagate as before
-
-        return rician
+        return noise_real
 
 
 if __name__ == '__main__':
